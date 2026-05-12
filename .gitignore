@@ -1,3 +1,4 @@
 output/
 runs/
 best_model.pth
+__pycache__/
