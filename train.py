@@ -1,12 +1,12 @@
 """
-训练床朝向 Circle Regression 模型
+训练床朝向 HOE 模型
 
 用法:
     python train.py [--epochs 60] [--bs 64] [--lr 1e-4] [--warmup 3]
     python train.py --resume  # 从上次 best_model.pth 继续训练
 
 TensorBoard:
-    tensorboard --logdir /home/tom-wang/Documents/bed-orientation/runs
+    tensorboard --logdir /home/oliver/Documents/bed-orientation/runs
 """
 
 import argparse
@@ -18,10 +18,10 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
 from net import YawRegressor
-from utils import BedDataset, build_transforms, angular_loss, evaluate
+from utils import BedDataset, build_transforms, hoe_loss, evaluate
 
-DATA_DEFAULT   = "/home/tom-wang/Documents/data/bed-orientation"
-OUTPUT_DEFAULT = "/home/tom-wang/Documents/bed-orientation"
+DATA_DEFAULT   = "/home/oliver/Documents/data/bed-orientation"
+OUTPUT_DEFAULT = "/home/oliver/Documents/bed-orientation"
 
 
 def train(args):
@@ -42,7 +42,7 @@ def train(args):
     model = YawRegressor(backbone=args.backbone).to(device)
     optimizer = torch.optim.AdamW([
         {"params": model.backbone.parameters(), "lr": args.lr * 0.1},
-        {"params": model.head.parameters(),     "lr": args.lr},
+        {"params": list(model.fc_norm.parameters()) + list(model.hoe_head.parameters()), "lr": args.lr},
     ], weight_decay=1e-4)
     # T_max 对应解冻后的有效训练 epoch 数，让 LR 在结束时才降到最低
     effective_epochs = args.epochs - args.warmup
@@ -50,8 +50,9 @@ def train(args):
         optimizer, T_max=effective_epochs, eta_min=1e-6
     )
 
-    start_epoch = 1
-    best_mae    = float("inf")
+    start_epoch   = 1
+    best_mae      = float("inf")
+    no_improve    = 0
 
     # ── Resume ──
     if args.resume and save_path.exists():
@@ -88,7 +89,7 @@ def train(args):
         total_loss = 0.0
         for imgs, gts in train_dl:
             imgs, gts = imgs.to(device), gts.to(device)
-            loss = angular_loss(model(imgs), gts)
+            loss = hoe_loss(model(imgs), gts)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
@@ -104,27 +105,35 @@ def train(args):
         val_loss = metrics["mae"]
 
         # ── TensorBoard ──
-        writer.add_scalars("Loss", {"train": train_loss, "val": val_loss}, epoch)
-        writer.add_scalar("Metrics/MAE",    metrics["mae"],   epoch)
-        writer.add_scalar("Metrics/acc@5",  metrics["acc5"],  epoch)
-        writer.add_scalar("Metrics/acc@10", metrics["acc10"], epoch)
-        writer.add_scalar("Metrics/acc@15", metrics["acc15"], epoch)
-        writer.add_scalar("Metrics/acc@30", metrics["acc30"], epoch)
+        writer.add_scalar("Loss/train_kldiv", train_loss,       epoch)
+        writer.add_scalar("Metrics/MAE",      metrics["mae"],   epoch)
+        writer.add_scalar("Metrics/acc@5",    metrics["acc5"],  epoch)
+        writer.add_scalar("Metrics/acc@10",   metrics["acc10"], epoch)
+        writer.add_scalar("Metrics/acc@15",   metrics["acc15"], epoch)
+        writer.add_scalar("Metrics/acc@30",   metrics["acc30"], epoch)
         writer.add_scalar("LR", scheduler.get_last_lr()[0], epoch)
 
-        # ── checkpoint ──
-        mark = " ★" if val_loss < best_mae else ""
+        # ── checkpoint & early stop ──
         if val_loss < best_mae:
-            best_mae = val_loss
+            best_mae   = val_loss
+            no_improve = 0
+            mark = " ★"
             torch.save({"backbone":   args.backbone,
                         "state_dict": model.state_dict(),
                         "epoch":      epoch,
                         "best_mae":   best_mae}, save_path)
+        else:
+            no_improve += 1
+            mark = f" (no improve {no_improve}/{args.patience})"
 
         print(f"Epoch {epoch:3d}/{args.epochs}  "
-              f"train={train_loss:.2f}°  val={val_loss:.2f}°  "
+              f"train_kldiv={train_loss:.4f}  val_mae={val_loss:.2f}°  "
               f"acc@5°={metrics['acc5']:.1f}%  acc@10°={metrics['acc10']:.1f}%"
               f"{mark}")
+
+        if no_improve >= args.patience:
+            print(f"\nEarly stopping: val MAE 连续 {args.patience} epoch 无改善")
+            break
 
     writer.close()
     print(f"\n最优 val MAE: {best_mae:.2f}°  已保存至 {save_path}")
@@ -140,6 +149,8 @@ if __name__ == "__main__":
     parser.add_argument("--lr",       type=float, default=1e-4)
     parser.add_argument("--warmup",   type=int,   default=3,
                         help="前 N 个 epoch 冻结 backbone 只训练 head")
+    parser.add_argument("--patience", type=int,   default=10,
+                        help="early stopping patience（默认 10 epoch）")
     parser.add_argument("--resume",   action="store_true",
                         help="从 best_model.pth 继续训练")
     args = parser.parse_args()

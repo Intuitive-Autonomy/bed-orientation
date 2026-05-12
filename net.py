@@ -3,6 +3,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import models
 
+NUM_BINS = 72  # 5° per bin, covers 0~355°
+
 
 class YawRegressor(nn.Module):
     def __init__(self, backbone="resnet50", pretrained=True):
@@ -21,14 +23,9 @@ class YawRegressor(nn.Module):
             raise ValueError(f"Unknown backbone: {backbone}")
 
         self.backbone = base
-        self.head = nn.Sequential(
-            nn.Linear(feat_dim, 256),
-            nn.ReLU(inplace=True),
-            nn.Dropout(0.3),
-            nn.Linear(256, 2),  # (sin_yaw, cos_yaw)
-        )
+        self.fc_norm = nn.LayerNorm(feat_dim)
+        self.hoe_head = nn.Linear(feat_dim, NUM_BINS)
 
     def forward(self, x):
         feat = self.backbone(x)
-        out = self.head(feat)
-        return F.normalize(out, dim=1)  # 单位圆上的向量
+        return F.softmax(self.hoe_head(self.fc_norm(feat)), dim=1)  # (B, 72)

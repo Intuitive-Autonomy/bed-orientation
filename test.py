@@ -26,8 +26,8 @@ from torch.utils.data import DataLoader
 from net import YawRegressor
 from utils import BedDataset, build_transforms, evaluate, pred_to_yaw
 
-DATA_DEFAULT = "/home/tom-wang/Documents/data/bed-orientation"
-CKPT_DEFAULT = "/home/tom-wang/Documents/bed-orientation/best_model.pth"
+DATA_DEFAULT = "/home/oliver/Documents/data/bed-orientation"
+CKPT_DEFAULT = "/home/oliver/Documents/bed-orientation/best_model.pth"
 
 
 def load_model(ckpt_path, device):
@@ -81,15 +81,14 @@ def visualize_val(model, args, device):
     axes = np.array(axes).reshape(-1)
 
     for ax, idx in zip(axes[:len(indices)], indices):
-        img_tensor, gt_vec = val_ds[idx]
-        gt_yaw = pred_to_yaw(gt_vec)
+        img_tensor, gt_yaw_t = val_ds[idx]
+        gt_yaw = gt_yaw_t.item()
 
         with torch.no_grad():
-            pred_vec = model(img_tensor.unsqueeze(0).to(device))[0].cpu()
-        pred_yaw = pred_to_yaw(pred_vec)
+            pred_prob = model(img_tensor.unsqueeze(0).to(device))[0].cpu()
+        pred_yaw = pred_to_yaw(pred_prob)
 
-        cos_diff = (pred_vec * gt_vec).sum().clamp(-1 + 1e-7, 1 - 1e-7)
-        err = math.degrees(math.acos(cos_diff.item()))
+        err = abs((pred_yaw - gt_yaw + 180) % 360 - 180)
 
         # 还原图片显示
         mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
