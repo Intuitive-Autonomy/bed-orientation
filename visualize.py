@@ -1,145 +1,73 @@
-import json
-import matplotlib.pyplot as plt
-import numpy as np
-import random
+"""
+数据正确性可视化 (训练前自检) —— 交互式 3D 彩色点云。
+
+对随机若干帧弹出 Open3D 窗口, 在相机系彩色点云上叠加:
+  - 绿色框 = 原始标注框 (corners_cam)
+  - 品红框 = 硬约束重建框 (up=N_GRAVITY, 床底贴地面)
+  - 黄色线 = 朝向(长轴)
+并打印 锚点-标注中心距离 / 参数化重投影误差 / 硬约束位移, 验证管线正确性。
+关闭当前窗口弹出下一帧。
+
+用法:
+    python visualize.py [--n 6] [--frames 000100 000800 ...]
+"""
+
 import argparse
-import glob
-import os
-from PIL import Image
+import json
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--dir", default="/home/oliver/Documents/bed-orientation/output",
-                    help="数据集根目录（含 labels*.json 和 images/）")
-parser.add_argument("--n", type=int, default=5, help="随机可视化样本数")
-args, _ = parser.parse_known_args()
+import numpy as np
 
-OUTPUT_DIR = args.dir
-IMAGES_DIR = os.path.join(OUTPUT_DIR, "images")
+import geometry as G
+import viz3d
+from utils import load_frame, build_geom_prior, INTRINSIC, LABEL_JSON
 
 
-def load_labels():
-    # 优先读合并后的 labels.json，否则合并所有分片
-    merged = os.path.join(OUTPUT_DIR, "labels.json")
-    if os.path.exists(merged):
-        with open(merged) as f:
-            return json.load(f)
-    shards = sorted(glob.glob(os.path.join(OUTPUT_DIR, "labels_*_*.json")))
-    all_labels = []
-    for p in shards:
-        with open(p) as f:
-            all_labels.extend(json.load(f))
-    return all_labels
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--n", type=int, default=6)
+    ap.add_argument("--frames", nargs="*", default=None)
+    ap.add_argument("--stride", type=int, default=2, help="点云下采样步长")
+    args = ap.parse_args()
 
+    *_, K = G.load_intrinsics(INTRINSIC)
+    labels = json.load(open(LABEL_JSON))
 
-def draw_top_view(ax, bed_pos, bed_yaw, camera_pos, fov_degrees=90):
-    cx, cy = camera_pos[0], camera_pos[1]
-    bx, by = bed_pos[0], bed_pos[1]
-
-    # 相机固定朝 +Y
-    fwd_x, fwd_y = 0.0, 1.0
-    rgt_x, rgt_y = fwd_y, -fwd_x
-
-    rel_x, rel_y = bx - cx, by - cy
-    dist_2d = np.sqrt(rel_x**2 + rel_y**2) or 1e-6
-    bed_cam_x = rel_x * rgt_x + rel_y * rgt_y
-    bed_cam_y = rel_x * fwd_x + rel_y * fwd_y
-
-    margin = max(0.6, dist_2d * 0.35)
-    xmin = min(0, bed_cam_x) - margin
-    xmax = max(0, bed_cam_x) + margin
-    ymin = min(0, bed_cam_y) - margin
-    ymax = max(0, bed_cam_y) + margin
-    xr, yr = xmax - xmin, ymax - ymin
-    if xr > yr:
-        pad = (xr - yr) / 2; ymin -= pad; ymax += pad
+    if args.frames:
+        frames = args.frames
     else:
-        pad = (yr - xr) / 2; xmin -= pad; xmax += pad
+        keys = sorted(labels.keys())
+        frames = [keys[i] for i in np.linspace(0, len(keys) - 1, args.n).astype(int)]
 
-    ax.set_aspect('equal')
-    ax.set_xlim(xmin, xmax)
-    ax.set_ylim(ymin, ymax)
-    ax.set_xlabel('X  ← camera left | camera right →', fontsize=9)
-    ax.set_ylabel('Y  (camera forward)', fontsize=9)
-    ax.set_title('Top View (Camera Frame)', fontsize=12)
-    ax.grid(True, alpha=0.3)
+    print(f"{'frame':>7} {'id':>3} {'anchor-dist(m)':>15} "
+          f"{'reproj(px)':>11} {'constr-err(m)':>14} {'topdown°':>9}")
+    for fr in frames:
+        rgb, depth_m, inst = load_frame(fr)
+        floor_d = G.estimate_floor_offset(depth_m, K)
+        pts, cols = viz3d.backproject_colored(rgb, depth_m, K, stride=args.stride)
+        geoms = []
+        for o in labels[fr]:
+            corners = G.compose_corners(o["center_cam"], o["size"], o["cam_topdown_deg"])
+            uv_lbl = G.project_points(np.array(o["corners_cam"]), K)
+            uv_rec = G.project_points(corners, K)
+            v = ~np.isnan(uv_lbl).any(1) & ~np.isnan(uv_rec).any(1)
+            reproj = (np.linalg.norm(uv_lbl[v][:, None] - uv_rec[v][None], axis=2).min(1).mean()
+                      if v.sum() else float("nan"))
 
-    # 相机
-    ax.plot(0, 0, 'bo', markersize=12, label='Camera')
-    cam_arrow_len = dist_2d * 0.25
-    ax.arrow(0, 0, 0, cam_arrow_len,
-             head_width=dist_2d * 0.06, head_length=dist_2d * 0.04,
-             fc='blue', ec='blue', alpha=0.8)
+            _, anchor = build_geom_prior(depth_m, inst == o["instance_id"], K)
+            dist = float(np.linalg.norm(anchor - np.array(o["center_cam"])))
 
-    # FOV 扇形
-    fov_half = np.radians(fov_degrees / 2)
-    base_angle = np.pi / 2
-    fov_dist = dist_2d * 1.15
-    angle1 = base_angle + fov_half
-    angle2 = base_angle - fov_half
-    ax.plot([0, fov_dist * np.cos(angle1)], [0, fov_dist * np.sin(angle1)],
-            'b--', alpha=0.3, linewidth=1)
-    ax.plot([0, fov_dist * np.cos(angle2)], [0, fov_dist * np.sin(angle2)],
-            'b--', alpha=0.3, linewidth=1)
-    thetas = np.linspace(angle2, angle1, 50)
-    arc_x = np.concatenate([[0], fov_dist * np.cos(thetas), [0]])
-    arc_y = np.concatenate([[0], fov_dist * np.sin(thetas), [0]])
-    ax.fill(arc_x, arc_y, color='blue', alpha=0.1)
+            cc = G.constrain_center(o["center_cam"], o["size"][2], floor_d)
+            corners_c = G.compose_corners(cc, o["size"], o["cam_topdown_deg"], G.N_GRAVITY)
+            constr_err = float(np.linalg.norm(cc - np.array(o["center_cam"])))
 
-    # 床
-    ax.plot(bed_cam_x, bed_cam_y, 'ro', markersize=10, label='Bed')
+            geoms.append(viz3d.box_lineset(np.array(o["corners_cam"]), (0, 1, 0)))   # 绿=GT
+            geoms.append(viz3d.box_lineset(corners_c, (1, 0, 1)))                    # 品红=约束
+            geoms.append(viz3d.heading_lineset(cc, o["cam_topdown_deg"], o["size"][0]))
+            print(f"{fr:>7} {o['instance_id']:>3} {dist:>15.3f} {reproj:>11.2f} "
+                  f"{constr_err:>14.3f} {o['cam_topdown_deg']:>9.1f}")
 
-    # 朝向箭头：0°=headboard朝相机(+Y)，顺时针为正
-    arrow_length = dist_2d * 0.18
-    display_angle_rad = np.radians((180 - bed_yaw) % 360)
-    ax.arrow(bed_cam_x, bed_cam_y,
-             arrow_length * np.cos(display_angle_rad),
-             arrow_length * np.sin(display_angle_rad),
-             head_width=dist_2d * 0.05, head_length=dist_2d * 0.03,
-             fc='red', ec='red', linewidth=2)
-
-    ax.text(bed_cam_x, bed_cam_y + dist_2d * 0.12,
-            f'Dist: {dist_2d:.2f}m\nYaw: {bed_yaw:.1f}°',
-            ha='center', fontsize=9,
-            bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
-
-    ax.legend(loc='upper right', fontsize=9)
-
-
-def visualize_samples(num_samples=5):
-    labels = load_labels()
-    selected = random.sample(labels, min(num_samples, len(labels)))
-
-    for idx, sample in enumerate(selected):
-        fig = plt.figure(figsize=(16, 5))
-
-        img_path = os.path.join(IMAGES_DIR, sample['image'])
-        img = Image.open(img_path)
-
-        bed_pos = sample['bed_location']
-        bed_yaw = sample['rotation_yaw_degrees']
-        camera_pos = sample['camera_config']['location']
-        fov = 2 * np.degrees(np.arctan2(
-            sample['camera_config']['width'] / 2,
-            sample['camera_config']['fx']
-        ))
-
-        ax_img = plt.subplot(1, 2, 1)
-        ax_img.imshow(img)
-        ax_img.axis('off')
-        ax_img.set_title(
-            f"Sample {sample['sample_id']}  |  {sample['bed_model']}  |  "
-            f"bg={'yes' if sample['has_background'] else 'no'}",
-            fontsize=11
-        )
-
-        ax_top = plt.subplot(1, 2, 2)
-        draw_top_view(ax_top, bed_pos, bed_yaw, camera_pos, fov_degrees=fov)
-
-        plt.tight_layout()
-        print(f"Sample {idx+1}/{num_samples}  id={sample['sample_id']}  yaw={bed_yaw:.1f}°")
-        plt.show()
-        plt.close()
+        viz3d.show(pts, cols, geoms, title=f"frame {fr}  (green=GT  magenta=constrained)")
 
 
 if __name__ == "__main__":
-    visualize_samples(args.n)
+    main()

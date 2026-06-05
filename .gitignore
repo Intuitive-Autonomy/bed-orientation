@@ -1,4 +1,6 @@
 output/
 runs/
+vis_check/
+vis_pred/
 best_model.pth
 __pycache__/

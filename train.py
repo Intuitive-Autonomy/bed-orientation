@@ -1,12 +1,12 @@
 """
-训练床朝向 HOE 模型
+训练 床 3D 框 + 朝向 模型 (BedBox3DNet)。
 
 用法:
-    python train.py [--epochs 60] [--bs 64] [--lr 1e-4] [--warmup 3]
-    python train.py --resume  # 从上次 best_model.pth 继续训练
+    python train.py [--epochs 60] [--bs 32] [--lr 1e-4] [--warmup 3]
+    python train.py --resume
 
 TensorBoard:
-    tensorboard --logdir /home/oliver/Documents/bed-orientation/runs
+    tensorboard --logdir runs
 """
 
 import argparse
@@ -16,66 +16,57 @@ from datetime import datetime
 import torch
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
 
-from net import YawRegressor
-from utils import BedDataset, build_transforms, hoe_loss, evaluate
+from net import BedBox3DNet
+from utils import BedBox3DDataset, bedbox_loss, evaluate, collate_frames
 
-DATA_DEFAULT   = "/home/oliver/Documents/data/bed-orientation"
-OUTPUT_DEFAULT = "/home/oliver/Documents/bed-orientation"
+OUTPUT_DEFAULT = "/home/oliver/Documents/orientation_models/bed-orientation"
 
 
 def train(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    out_dir   = Path(args.output)
+    out_dir = Path(args.output)
     save_path = out_dir / "best_model.pth"
 
-    train_tf, val_tf = build_transforms()
-    train_ds = BedDataset(args.data, "train", train_tf, augment=True)
-    val_ds   = BedDataset(args.data, "val",   val_tf,   augment=False)
+    train_ds = BedBox3DDataset("train", augment=True)
+    val_ds   = BedBox3DDataset("val",   augment=False)
     train_dl = DataLoader(train_ds, batch_size=args.bs, shuffle=True,
-                          num_workers=4, pin_memory=True)
-    val_dl   = DataLoader(val_ds,   batch_size=args.bs, shuffle=False,
-                          num_workers=4, pin_memory=True)
-    print(f"Train: {len(train_ds)}  Val: {len(val_ds)}")
+                          num_workers=args.workers, pin_memory=True, drop_last=True,
+                          collate_fn=collate_frames)
+    val_dl   = DataLoader(val_ds, batch_size=args.bs, shuffle=False,
+                          num_workers=args.workers, pin_memory=True,
+                          collate_fn=collate_frames)
+    print(f"Train frames: {len(train_ds)}  Val frames: {len(val_ds)}  (bs={args.bs} 帧/批)")
 
-    # ── 模型 ──
-    model = YawRegressor(backbone=args.backbone).to(device)
+    model = BedBox3DNet(backbone=args.backbone).to(device)
+    head_params = (list(model.geom_mlp.parameters()) + list(model.fuse_norm.parameters())
+                   + list(model.center_head.parameters()) + list(model.size_head.parameters())
+                   + list(model.heading_head.parameters()))
     optimizer = torch.optim.AdamW([
         {"params": model.backbone.parameters(), "lr": args.lr * 0.1},
-        {"params": list(model.fc_norm.parameters()) + list(model.hoe_head.parameters()), "lr": args.lr},
+        {"params": head_params, "lr": args.lr},
     ], weight_decay=1e-4)
-    # T_max 对应解冻后的有效训练 epoch 数，让 LR 在结束时才降到最低
-    effective_epochs = args.epochs - args.warmup
+    effective_epochs = max(1, args.epochs - args.warmup)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=effective_epochs, eta_min=1e-6
-    )
+        optimizer, T_max=effective_epochs, eta_min=1e-6)
 
-    start_epoch   = 1
-    best_mae      = float("inf")
-    no_improve    = 0
-
-    # ── Resume ──
+    start_epoch, best, no_improve = 1, float("inf"), 0
     if args.resume and save_path.exists():
         ckpt = torch.load(save_path, map_location=device)
         model.load_state_dict(ckpt["state_dict"])
         start_epoch = ckpt.get("epoch", 0) + 1
-        best_mae    = ckpt.get("best_mae", float("inf"))
-        # 恢复 scheduler 到对应步数
-        resume_steps = max(0, start_epoch - 1 - args.warmup)
-        for _ in range(resume_steps):
+        best = ckpt.get("best", float("inf"))
+        for _ in range(max(0, start_epoch - 1 - args.warmup)):
             scheduler.step()
-        print(f"Resume from epoch {start_epoch}  best_mae={best_mae:.2f}°")
+        print(f"Resume epoch {start_epoch}  best={best:.4f}")
     else:
         print(f"Device: {device}  Backbone: {args.backbone}")
 
     run_name = f"{args.backbone}_{datetime.now().strftime('%m%d_%H%M')}"
-    log_dir  = out_dir / "runs" / run_name
-    log_dir.mkdir(parents=True, exist_ok=True)
-    writer   = SummaryWriter(log_dir=str(log_dir))
-    print(f"TensorBoard log: {log_dir}")
+    writer = SummaryWriter(log_dir=str(out_dir / "runs" / run_name))
 
     for epoch in range(start_epoch, args.epochs + 1):
-        # warmup: 冻结 backbone
         if epoch <= args.warmup:
             for p in model.backbone.parameters():
                 p.requires_grad_(False)
@@ -84,74 +75,66 @@ def train(args):
                 p.requires_grad_(True)
             print(f"Epoch {epoch}: 解冻 backbone")
 
-        # ── train ──
         model.train()
-        total_loss = 0.0
-        for imgs, gts in train_dl:
-            imgs, gts = imgs.to(device), gts.to(device)
-            loss = hoe_loss(model(imgs), gts)
+        run_loss, n_batches = 0.0, 0
+        pbar = tqdm(train_dl, desc=f"Epoch {epoch}/{args.epochs}", ncols=110, leave=False)
+        for batch, group in pbar:
+            batch = {k: v.to(device) for k, v in batch.items()}
+            batch["group"] = group.to(device)
+            loss, parts = bedbox_loss(model(batch["img"], batch["geom"]), batch)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-            total_loss += loss.item() * len(imgs)
-
+            run_loss += loss.item(); n_batches += 1
+            pbar.set_postfix(loss=f"{run_loss/n_batches:.3f}",
+                             c=f"{parts['center']:.2f}", s=f"{parts['size']:.2f}",
+                             h=f"{parts['heading']:.2f}", ovl=f"{parts['overlap']:.2f}")
         if epoch > args.warmup:
             scheduler.step()
+        train_loss = run_loss / max(1, n_batches)
 
-        train_loss = total_loss / len(train_ds)
+        m = evaluate(model, val_dl, device)
+        # 综合评分: center(米) + size(米) + heading(度->放缩) + 重叠(米)
+        score = m["center_err"] + m["size_err"] + m["head_mae"] / 90.0 + m["overlap"]
 
-        # ── val ──
-        metrics  = evaluate(model, val_dl, device)
-        val_loss = metrics["mae"]
-
-        # ── TensorBoard ──
-        writer.add_scalar("Loss/train_kldiv", train_loss,       epoch)
-        writer.add_scalar("Metrics/MAE",      metrics["mae"],   epoch)
-        writer.add_scalar("Metrics/acc@5",    metrics["acc5"],  epoch)
-        writer.add_scalar("Metrics/acc@10",   metrics["acc10"], epoch)
-        writer.add_scalar("Metrics/acc@15",   metrics["acc15"], epoch)
-        writer.add_scalar("Metrics/acc@30",   metrics["acc30"], epoch)
+        writer.add_scalar("Loss/train",        train_loss,      epoch)
+        writer.add_scalar("Val/center_err_m",  m["center_err"], epoch)
+        writer.add_scalar("Val/size_err_m",    m["size_err"],   epoch)
+        writer.add_scalar("Val/head_mae_deg",  m["head_mae"],   epoch)
+        writer.add_scalar("Val/head_acc10",    m["head_acc10"], epoch)
+        writer.add_scalar("Val/overlap_m",     m["overlap"],    epoch)
         writer.add_scalar("LR", scheduler.get_last_lr()[0], epoch)
 
-        # ── checkpoint & early stop ──
-        if val_loss < best_mae:
-            best_mae   = val_loss
-            no_improve = 0
-            mark = " ★"
-            torch.save({"backbone":   args.backbone,
-                        "state_dict": model.state_dict(),
-                        "epoch":      epoch,
-                        "best_mae":   best_mae}, save_path)
+        if score < best:
+            best, no_improve, mark = score, 0, " ★"
+            torch.save({"backbone": args.backbone, "state_dict": model.state_dict(),
+                        "epoch": epoch, "best": best}, save_path)
         else:
             no_improve += 1
             mark = f" (no improve {no_improve}/{args.patience})"
 
-        print(f"Epoch {epoch:3d}/{args.epochs}  "
-              f"train_kldiv={train_loss:.4f}  val_mae={val_loss:.2f}°  "
-              f"acc@5°={metrics['acc5']:.1f}%  acc@10°={metrics['acc10']:.1f}%"
-              f"{mark}")
+        print(f"Epoch {epoch:3d}/{args.epochs}  loss={train_loss:.3f}  "
+              f"center={m['center_err']:.3f}m  size={m['size_err']:.3f}m  "
+              f"head={m['head_mae']:.1f}° acc@10={m['head_acc10']:.0f}%  "
+              f"ovl={m['overlap']*100:.1f}cm{mark}")
 
         if no_improve >= args.patience:
-            print(f"\nEarly stopping: val MAE 连续 {args.patience} epoch 无改善")
+            print(f"\nEarly stop: {args.patience} epoch 无改善")
             break
 
     writer.close()
-    print(f"\n最优 val MAE: {best_mae:.2f}°  已保存至 {save_path}")
+    print(f"\n最优综合分: {best:.4f}  已保存至 {save_path}")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data",     default=DATA_DEFAULT)
-    parser.add_argument("--output",   default=OUTPUT_DEFAULT)
-    parser.add_argument("--backbone", default="resnet50", choices=["resnet50", "resnet18"])
-    parser.add_argument("--epochs",   type=int,   default=60)
-    parser.add_argument("--bs",       type=int,   default=64)
-    parser.add_argument("--lr",       type=float, default=1e-4)
-    parser.add_argument("--warmup",   type=int,   default=3,
-                        help="前 N 个 epoch 冻结 backbone 只训练 head")
-    parser.add_argument("--patience", type=int,   default=10,
-                        help="early stopping patience（默认 10 epoch）")
-    parser.add_argument("--resume",   action="store_true",
-                        help="从 best_model.pth 继续训练")
-    args = parser.parse_args()
-    train(args)
+    p = argparse.ArgumentParser()
+    p.add_argument("--output",   default=OUTPUT_DEFAULT)
+    p.add_argument("--backbone", default="resnet18", choices=["resnet18", "resnet50"])
+    p.add_argument("--epochs",   type=int, default=60)
+    p.add_argument("--bs",       type=int, default=16, help="每批帧数(同帧床用于重叠损失)")
+    p.add_argument("--lr",       type=float, default=1e-4)
+    p.add_argument("--warmup",   type=int, default=3)
+    p.add_argument("--patience", type=int, default=12)
+    p.add_argument("--workers",  type=int, default=6)
+    p.add_argument("--resume",   action="store_true")
+    train(p.parse_args())
