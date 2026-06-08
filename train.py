@@ -9,6 +9,13 @@ TensorBoard:
     tensorboard --logdir runs
 """
 
+import os
+# 限制每个 data worker 的 BLAS/OpenMP 线程数, 避免 numpy/cv2 各开 32 线程导致
+# 进程数×核数 的过订阅 (load 飙到上百、GPU 反而挨饿)。须在 import numpy/torch 之前设置。
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+           "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+
 import argparse
 from pathlib import Path
 from datetime import datetime
@@ -19,9 +26,11 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 from net import BedBox3DNet
-from utils import BedBox3DDataset, bedbox_loss, evaluate, collate_frames
+from utils import (BedBox3DDataset, bedbox_loss, evaluate, collate_frames,
+                   build_sources, assemble_batch)
 
 OUTPUT_DEFAULT = "/home/oliver/Documents/orientation_models/bed-orientation"
+YOLO_DEFAULT   = "/home/oliver/Documents/semantic_perception/yolo26m-seg-custom.pt"
 
 
 def train(args):
@@ -29,15 +38,20 @@ def train(args):
     out_dir = Path(args.output)
     save_path = out_dir / "best_model.pth"
 
-    train_ds = BedBox3DDataset("train", augment=True)
-    val_ds   = BedBox3DDataset("val",   augment=False)
-    train_dl = DataLoader(train_ds, batch_size=args.bs, shuffle=True,
-                          num_workers=args.workers, pin_memory=True, drop_last=True,
-                          collate_fn=collate_frames)
-    val_dl   = DataLoader(val_ds, batch_size=args.bs, shuffle=False,
-                          num_workers=args.workers, pin_memory=True,
-                          collate_fn=collate_frames)
+    sources = build_sources()
+    train_ds = BedBox3DDataset("train", augment=True, sources=sources)
+    val_ds   = BedBox3DDataset("val",   augment=False, sources=sources)
+    dl_kw = dict(num_workers=args.workers, collate_fn=collate_frames)
+    if args.workers > 0:                       # 复用 worker 进程 + 预取
+        dl_kw.update(persistent_workers=True, prefetch_factor=4)
+    train_dl = DataLoader(train_ds, batch_size=args.bs, shuffle=True, drop_last=True, **dl_kw)
+    val_dl   = DataLoader(val_ds, batch_size=args.bs, shuffle=False, **dl_kw)
     print(f"Train frames: {len(train_ds)}  Val frames: {len(val_ds)}  (bs={args.bs} 帧/批)")
+
+    # YOLO 分割模型(主循环 GPU 实时跑): 训练/验证都用它分割床 mask
+    from ultralytics import YOLO
+    yolo = YOLO(args.yolo)
+    print(f"YOLO 分割模型: {args.yolo}")
 
     model = BedBox3DNet(backbone=args.backbone).to(device)
     head_params = (list(model.geom_mlp.parameters()) + list(model.fuse_norm.parameters())
@@ -77,8 +91,11 @@ def train(args):
 
         model.train()
         run_loss, n_batches = 0.0, 0
-        pbar = tqdm(train_dl, desc=f"Epoch {epoch}/{args.epochs}", ncols=110, leave=False)
-        for batch, group in pbar:
+        pbar = tqdm(train_dl, desc=f"Epoch {epoch}/{args.epochs}", ncols=120, leave=False)
+        for frames in pbar:
+            batch, group = assemble_batch(frames, yolo, conf=args.conf)   # YOLO 分割+匹配 GT
+            if batch is None:
+                continue
             batch = {k: v.to(device) for k, v in batch.items()}
             batch["group"] = group.to(device)
             loss, parts = bedbox_loss(model(batch["img"], batch["geom"]), batch)
@@ -93,7 +110,7 @@ def train(args):
             scheduler.step()
         train_loss = run_loss / max(1, n_batches)
 
-        m = evaluate(model, val_dl, device)
+        m = evaluate(model, val_dl, device, yolo, conf=args.conf)
         # 综合评分: center(米) + size(米) + heading(度->放缩) + 重叠(米)
         score = m["center_err"] + m["size_err"] + m["head_mae"] / 90.0 + m["overlap"]
 
@@ -103,6 +120,7 @@ def train(args):
         writer.add_scalar("Val/head_mae_deg",  m["head_mae"],   epoch)
         writer.add_scalar("Val/head_acc10",    m["head_acc10"], epoch)
         writer.add_scalar("Val/overlap_m",     m["overlap"],    epoch)
+        writer.add_scalar("Val/yolo_recall",   m["recall"],     epoch)
         writer.add_scalar("LR", scheduler.get_last_lr()[0], epoch)
 
         if score < best:
@@ -116,7 +134,7 @@ def train(args):
         print(f"Epoch {epoch:3d}/{args.epochs}  loss={train_loss:.3f}  "
               f"center={m['center_err']:.3f}m  size={m['size_err']:.3f}m  "
               f"head={m['head_mae']:.1f}° acc@10={m['head_acc10']:.0f}%  "
-              f"ovl={m['overlap']*100:.1f}cm{mark}")
+              f"ovl={m['overlap']*100:.1f}cm  recall={m['recall']:.0f}%{mark}")
 
         if no_improve >= args.patience:
             print(f"\nEarly stop: {args.patience} epoch 无改善")
@@ -135,6 +153,8 @@ if __name__ == "__main__":
     p.add_argument("--lr",       type=float, default=1e-4)
     p.add_argument("--warmup",   type=int, default=3)
     p.add_argument("--patience", type=int, default=12)
-    p.add_argument("--workers",  type=int, default=6)
+    p.add_argument("--workers",  type=int, default=8)
+    p.add_argument("--yolo",     default=YOLO_DEFAULT)
+    p.add_argument("--conf",     type=float, default=0.25, help="YOLO 床置信度阈值")
     p.add_argument("--resume",   action="store_true")
     train(p.parse_args())

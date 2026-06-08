@@ -17,6 +17,7 @@
 """
 
 import json
+import math
 import numpy as np
 
 # 数据集中相机近似水平时的默认重力反向（相机 -y）
@@ -99,6 +100,24 @@ def decompose_corners(corners):
     return center, np.array([L, W, H]), heading, up
 
 
+def box_params(corners, cam_dir, up=N_GRAVITY):
+    """
+    从标注 corners_cam + cam_dir 稳健地导出 (center, size(L,W,H), heading)，
+    与 compose_corners 自洽，不依赖标注的 size 排列 / 角点缠绕 / topdown 符号。
+        L 沿 cam_dir(投到地面)，W 沿短轴，H 沿 up。
+    """
+    corners = np.asarray(corners, np.float64)
+    up = up / (np.linalg.norm(up) + 1e-9)
+    center = corners.mean(0)
+    long = np.asarray(cam_dir, np.float64)
+    long = long - (long @ up) * up
+    long /= np.linalg.norm(long) + 1e-9
+    short = np.cross(up, long); short /= np.linalg.norm(short) + 1e-9
+    P = corners - center
+    size = np.array([np.ptp(P @ long), np.ptp(P @ short), np.ptp(P @ up)])
+    return center, size, axes_to_heading(long, up)
+
+
 def backproject(depth_m, K, mask=None):
     """深度图(米) + K -> 相机系点云 (N,3)。可选 mask 仅取被选像素且深度>0。"""
     H, W = depth_m.shape
@@ -130,6 +149,36 @@ def estimate_floor_offset(depth_m, K, n=N_GRAVITY, stride=4, band=0.10):
     s = P @ n                              # 沿 up 的坐标，地面最负
     lo = np.percentile(s, 5)
     return float(np.median(s[s < lo + band]))
+
+
+def estimate_gravity(depth_m, K, stride=4, n_iter=4, init=N_GRAVITY):
+    """
+    无标注相机: 从深度拟合地面平面法向作为重力反向(相机系, 指向上)。
+    以 init 为初值取最低一层点, 迭代 PCA 求法向; 偏离 init 超 30° 则回退 init。
+    """
+    init = np.asarray(init, np.float64); init = init / np.linalg.norm(init)
+    d = depth_m[::stride, ::stride]
+    vs, us = np.nonzero(d > 0)
+    if len(vs) < 100:
+        return init
+    z = d[vs, us]
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+    P = np.stack([(us * stride - cx) / fx * z, (vs * stride - cy) / fy * z, z], axis=1)
+    inl = P[(P @ init) <= np.percentile(P @ init, 15)]      # 最"下方"一层作种子
+    n = init
+    for _ in range(n_iter):
+        c = inl.mean(0)
+        _, _, Vt = np.linalg.svd(inl - c, full_matrices=False)
+        nn = Vt[-1]
+        if nn @ init < 0:
+            nn = -nn
+        if nn @ init < math.cos(math.radians(30)):           # 拟合跑偏 -> 回退
+            return init
+        new = P[np.abs(P @ nn - nn @ c) < 0.05]
+        if len(new) < 50:
+            break
+        inl, n = new, nn
+    return n / np.linalg.norm(n)
 
 
 def constrain_center(center_raw, size_H, floor_d, n=N_GRAVITY):

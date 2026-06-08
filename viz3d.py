@@ -38,8 +38,8 @@ def box_lineset(corners, color):
     return ls
 
 
-def heading_lineset(center, heading_deg, L, color=(1, 1, 0)):
-    long, _, _ = G.heading_to_axes(heading_deg, G.N_GRAVITY)
+def heading_lineset(center, heading_deg, L, up=G.N_GRAVITY, color=(1, 1, 0)):
+    long, _, _ = G.heading_to_axes(heading_deg, up)
     p0 = np.asarray(center, float)
     pts = np.array([p0, p0 + long * L * 0.6])
     ls = o3d.geometry.LineSet(
@@ -53,8 +53,10 @@ def heading_lineset(center, heading_deg, L, color=(1, 1, 0)):
 _FLIP = np.diag([1.0, -1.0, -1.0, 1.0])
 
 
-def show(pts, cols, geoms, title="scene"):
-    """弹出交互窗口: 彩色点云 + 给定几何体(框/箭头) + 相机坐标系。"""
+def show(pts, cols, geoms, title="scene", pump=None):
+    """弹出交互窗口: 彩色点云 + 给定几何体(框/箭头) + 相机坐标系。
+    pump 给定时(可调用)用非阻塞循环, 每帧调用一次 pump(), 便于与其它 GUI
+    窗口(如 cv2 mask 窗)共存并保持绘制; 否则用标准阻塞 draw_geometries。"""
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(pts)
     pcd.colors = o3d.utility.Vector3dVector(cols)
@@ -62,5 +64,15 @@ def show(pts, cols, geoms, title="scene"):
     geoms_all = [pcd, frame] + list(geoms)
     for g in geoms_all:                         # 统一翻转, 框仍严格套住点云
         g.transform(_FLIP)
-    o3d.visualization.draw_geometries(geoms_all, window_name=title,
-                                      width=1280, height=720)
+    if pump is None:
+        o3d.visualization.draw_geometries(geoms_all, window_name=title,
+                                          width=1280, height=720)
+        return
+    vis = o3d.visualization.Visualizer()
+    vis.create_window(window_name=title, width=1280, height=720)
+    for g in geoms_all:
+        vis.add_geometry(g)
+    while vis.poll_events():                     # 关闭窗口 -> 返回 False -> 退出
+        vis.update_renderer()
+        pump()
+    vis.destroy_window()
