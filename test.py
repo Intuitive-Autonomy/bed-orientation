@@ -5,10 +5,11 @@
     # 在 val set 上评估 (center/size/heading/overlap)
     python test.py --ckpt best_model.pth
 
-    # 推理并交互式 3D 彩色点云可视化 (集合 RGB-D+mask -> 集合 3D 框)
-    python test.py --ckpt best_model.pth --vis --n 8              # 用 GT mask
-    python test.py --ckpt best_model.pth --vis --cam right        # 只看某相机
-    python test.py --ckpt best_model.pth --vis --frames left:000983 right:001266
+    # 跨所有数据源随机 rollout 可视化 (集合 RGB-D+mask -> 集合 3D 框)
+    python test.py --ckpt best_model.pth --vis --n 8              # 随机 8 帧(GT mask)
+    python test.py --ckpt best_model.pth --vis --n 0              # 无限随机滚动
+    python test.py --ckpt best_model.pth --vis --cam may27_right  # 限定某数据源
+    python test.py --ckpt best_model.pth --vis --frames may27_left_000983 ...
 
     # 先用 YOLO 分割床 mask, 再预测 3D 框 (端到端, 含重叠去重)
     python test.py --ckpt best_model.pth --vis --seg --n 8
@@ -50,6 +51,23 @@ def render_mask_overlay(rgb, inst, confs):
             cv2.putText(out, f"bed{iid} {confs[iid]:.2f}", (int(xs.mean()) - 40, int(ys.mean())),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
     return out
+
+
+def draw_boxes_2d(img_bgr, boxes, K, gravity, color=(0, 0, 255)):
+    """把预测的 3D 框 + 朝向投影到 2D 图上(就地绘制)。color=BGR。"""
+    for b in boxes:
+        uv = G.project_points(b["corners"], K)
+        for a, c in G.BOX_EDGES:
+            if np.isnan(uv[a]).any() or np.isnan(uv[c]).any():
+                continue
+            cv2.line(img_bgr, tuple(np.round(uv[a]).astype(int)),
+                     tuple(np.round(uv[c]).astype(int)), color, 2, cv2.LINE_AA)
+        long, _, _ = G.heading_to_axes(b["heading_deg"], gravity)
+        tip = G.project_points(np.array([b["center"], b["center"] + long * b["size"][0] * 0.5]), K)
+        if not np.isnan(tip).any():
+            cv2.arrowedLine(img_bgr, tuple(tip[0].astype(int)), tuple(tip[1].astype(int)),
+                            (0, 255, 255), 2, cv2.LINE_AA, tipLength=0.25)
+    return img_bgr
 
 
 
@@ -125,13 +143,19 @@ def load_model(ckpt_path, device):
     return model
 
 
-def pick_frames(sources, cam, n):
-    """返回 [(src_name, frame_id)]: 指定相机或跨相机随机 n 帧。"""
-    pool = []
-    for name, src in sources.items():
-        if cam in ("all", name):
-            pool += [(name, fr) for fr in src.labels]
-    return random.sample(pool, min(n, len(pool)))
+def rollout_items(sources, cam="all", n=0):
+    """随机 rollout: 跨所有(cam='all')或指定数据源随机抽帧。
+    n>0 抽 n 帧; n<=0 无限滚动(每轮重新洗牌, 直到用户退出)。"""
+    pool = [(name, fr) for name, src in sources.items()
+            if cam in ("all", name) for fr in src.labels]
+    if not pool:
+        return
+    if n > 0:
+        yield from random.sample(pool, min(n, len(pool)))
+    else:
+        while True:
+            random.shuffle(pool)
+            yield from pool
 
 
 @torch.no_grad()
@@ -148,22 +172,27 @@ def visualize(model, items, sources, device, stride=2, yolo=None, conf=0.25):
 
         mask_win, pump = None, None
         if yolo is not None:
-            inst, confs = segment_beds(yolo, f"{src.rgb_dir}/{fr}.png", conf=conf)
-            mask_win = f"{name} {fr}  YOLO bed mask"
-            cv2.namedWindow(mask_win, cv2.WINDOW_NORMAL)
-            cv2.moveWindow(mask_win, 20, 20); cv2.resizeWindow(mask_win, 960, 540)
-            cv2.imshow(mask_win, render_mask_overlay(rgb, inst, confs))
-            pump = lambda: cv2.waitKey(15)     # 由 3D 循环每帧泵一次, 让 mask 窗保持绘制
+            inst, confs = segment_beds(yolo, src.paths[fr]["rgb"], conf=conf)
             boxes = infer_frame(model, rgb, depth_m, inst, src.K, src.gravity,
                                 device=device, instance_ids=list(confs))
             boxes = nms_3d(boxes, [confs[b["instance_id"]] for b in boxes],
                            src.gravity)                       # 3D 重叠去重
+            mask_win = f"{name} {fr}  YOLO bed mask + 3D box"
+            cv2.namedWindow(mask_win, cv2.WINDOW_NORMAL)
+            cv2.moveWindow(mask_win, 20, 20); cv2.resizeWindow(mask_win, 960, 540)
+            overlay2d = draw_boxes_2d(render_mask_overlay(rgb, inst, confs), boxes, src.K, src.gravity)
+            cv2.imshow(mask_win, overlay2d)
+            pump = lambda: cv2.waitKey(15)     # 由 3D 循环每帧泵一次, 让 mask 窗保持绘制
         else:
             boxes = infer_frame(model, rgb, depth_m, inst, src.K, src.gravity, device=device)
             confs = None
 
         geoms = [viz3d.box_lineset(np.array(o["corners_cam"]), (0, 1, 0))
                  for o in gt.values()]                        # GT 全部画绿(参考)
+        if boxes:                                             # 半透明拟合地面
+            floor_d = G.estimate_floor_offset(depth_m, src.K, src.gravity)
+            anchor = np.mean([b["center"] for b in boxes], axis=0)
+            geoms.append(viz3d.ground_plane(src.gravity, floor_d, anchor))
         for b in boxes:
             iid = b["instance_id"]
             geoms.append(viz3d.box_lineset(b["corners"], (1, 0, 0)))
@@ -197,25 +226,38 @@ def visualize_extdir(model, yolo, ext_dir, K, device, n=8, conf=0.25,
     gravity = G.N_GRAVITY if not gs else np.mean(gs, 0) / np.linalg.norm(np.mean(gs, 0))
     print(f"序列重力(相机系) = {gravity.round(4)}  (来自 {len(gs)} 帧近竖直地面拟合)")
 
-    picks = ([f"{ext_dir}/rgb/{f}" for f in frames] if frames
-             else random.sample(rgbs, min(n, len(rgbs))))
+    # --frames 显式指定则照单全收; 否则随机打乱, 只展示"有床分割结果"的帧, 共 n 张
+    explicit = bool(frames)
+    candidates = ([f"{ext_dir}/rgb/{f}" for f in frames] if explicit
+                  else random.sample(rgbs, len(rgbs)))
     print(f"{'frame':>8} {'#bed':>5} {'id':>3} {'center(xyz)':>20} "
           f"{'L,W,H':>16} {'head°':>7} {'conf':>5}")
-    for rf in picks:
+    shown = 0
+    for rf in candidates:
+        if not explicit and shown >= n:
+            break
         name = os.path.basename(rf)
+        inst, confs = segment_beds(yolo, rf, conf=conf, min_area=min_area)
+        if not confs and not explicit:        # 无床分割结果 -> 跳过(不计入 n)
+            continue
         rgb = cv2.cvtColor(cv2.imread(rf), cv2.COLOR_BGR2RGB)
         depth_m = cv2.imread(f"{ext_dir}/depth/{name}", cv2.IMREAD_UNCHANGED).astype(np.float32) / depth_scale
-        inst, confs = segment_beds(yolo, rf, conf=conf, min_area=min_area)
         boxes = infer_frame(model, rgb, depth_m, inst, K, gravity,
                             device=device, instance_ids=list(confs))
         boxes = nms_3d(boxes, [confs[b["instance_id"]] for b in boxes], gravity)
+        shown += 1
 
-        mask_win = f"{name}  YOLO bed mask"
+        mask_win = f"{name}  YOLO bed mask + 3D box"
         cv2.namedWindow(mask_win, cv2.WINDOW_NORMAL)
         cv2.moveWindow(mask_win, 20, 20); cv2.resizeWindow(mask_win, 960, 540)
-        cv2.imshow(mask_win, render_mask_overlay(rgb, inst, confs))
+        overlay2d = draw_boxes_2d(render_mask_overlay(rgb, inst, confs), boxes, K, gravity)
+        cv2.imshow(mask_win, overlay2d)
         pts, cols = viz3d.backproject_colored(rgb, depth_m, K, stride=stride)
         geoms = []
+        if boxes:                                            # 半透明拟合地面
+            floor_d = G.estimate_floor_offset(depth_m, K, gravity)
+            anchor = np.mean([b["center"] for b in boxes], axis=0)
+            geoms.append(viz3d.ground_plane(gravity, floor_d, anchor))
         for b in boxes:
             geoms.append(viz3d.box_lineset(b["corners"], (1, 0, 0)))
             geoms.append(viz3d.heading_lineset(b["center"], b["heading_deg"], b["size"][0], up=gravity))
@@ -236,7 +278,7 @@ def main():
     p.add_argument("--cam",    default="all",
                    help="all 或某源名: may27_center/may27_left/may27_right/apr11_left")
     p.add_argument("--frames", nargs="*", default=None, help="形如 cam:frame, 例 left:000983")
-    p.add_argument("--n",      type=int, default=8)
+    p.add_argument("--n",      type=int, default=8, help="rollout 帧数; <=0 表示无限随机滚动")
     p.add_argument("--bs",     type=int, default=16)
     p.add_argument("--stride", type=int, default=2)
     p.add_argument("--seg",    action="store_true", help="用 YOLO 分割床 mask 再预测(端到端)")
@@ -270,10 +312,13 @@ def main():
     sources = build_sources()
 
     if args.vis:
-        if args.frames:
-            items = [tuple(f.split(":")) for f in args.frames]
+        if args.frames:                       # 形如样本 id: may27_left_000983
+            items = [(next(n for n, s in sources.items() if fid in s.labels), fid)
+                     for fid in args.frames]
         else:
-            items = pick_frames(sources, args.cam, args.n)
+            items = rollout_items(sources, args.cam, args.n)   # 跨所有数据源随机 rollout
+            if args.n <= 0:
+                print("随机 rollout(所有数据源, 无限滚动; 关闭窗口看下一帧, Ctrl-C 退出)")
         yolo = None
         if args.seg:
             from ultralytics import YOLO
@@ -286,7 +331,7 @@ def main():
     yolo = YOLO(args.yolo)
     val_dl = DataLoader(BedBox3DDataset("val", sources=sources), batch_size=args.bs,
                         num_workers=4, collate_fn=collate_frames)
-    m = evaluate(model, val_dl, device, yolo, conf=args.conf)
+    m = evaluate(model, val_dl, device, yolo, conf=args.conf, yolo_prob=1.0)  # 部署式 YOLO 评估
     print(f"Val  recall={m['recall']:.1f}%  center_err={m['center_err']:.3f}m  "
           f"size_err={m['size_err']:.3f}m  head_mae={m['head_mae']:.1f}°  "
           f"acc@10°={m['head_acc10']:.1f}%  overlap={m['overlap']*100:.1f}cm")

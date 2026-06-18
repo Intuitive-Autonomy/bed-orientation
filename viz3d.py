@@ -49,6 +49,24 @@ def heading_lineset(center, heading_deg, L, up=G.N_GRAVITY, color=(1, 1, 0)):
     return ls
 
 
+def ground_plane(gravity, floor_d, center, half=3.0, step=0.12, color=(0.3, 0.7, 1.0)):
+    """拟合地面的半透明可视化: 在平面 n·p=floor_d 上铺一层点网格(透过缝隙可见场景)。
+    center 给一个场景点(如床中心/点云质心), 平面以其在地面的投影为中心。返回 PointCloud。"""
+    n = np.asarray(gravity, float); n = n / np.linalg.norm(n)
+    a = np.array([1.0, 0, 0]) if abs(n[0]) < 0.9 else np.array([0, 1.0, 0])
+    e1 = np.cross(n, a); e1 /= np.linalg.norm(e1)
+    e2 = np.cross(n, e1); e2 /= np.linalg.norm(e2)
+    c = np.asarray(center, float)
+    c = c - (n @ c - floor_d) * n                       # 投到地面
+    g = np.arange(-half, half + 1e-6, step)
+    gg1, gg2 = np.meshgrid(g, g)
+    pts = c + gg1.ravel()[:, None] * e1 + gg2.ravel()[:, None] * e2
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(pts)
+    pcd.colors = o3d.utility.Vector3dVector(np.tile(color, (len(pts), 1)))
+    return pcd
+
+
 # 相机光学系(y 下/z 前) -> 显示系(y 上): 绕 X 轴翻 180°, 使地面在下、场景正立
 _FLIP = np.diag([1.0, -1.0, -1.0, 1.0])
 

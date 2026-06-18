@@ -48,10 +48,14 @@ def train(args):
     val_dl   = DataLoader(val_ds, batch_size=args.bs, shuffle=False, **dl_kw)
     print(f"Train frames: {len(train_ds)}  Val frames: {len(val_ds)}  (bs={args.bs} 帧/批)")
 
-    # YOLO 分割模型(主循环 GPU 实时跑): 训练/验证都用它分割床 mask
-    from ultralytics import YOLO
-    yolo = YOLO(args.yolo)
-    print(f"YOLO 分割模型: {args.yolo}")
+    # 训练以 GT mask 为主; 仅当 yolo_prob>0 才加载 YOLO 用于偶尔混入真实噪声 mask
+    yolo = None
+    if args.yolo_prob > 0:
+        from ultralytics import YOLO
+        yolo = YOLO(args.yolo)
+        print(f"YOLO mask 混入概率: {args.yolo_prob}  模型: {args.yolo}")
+    else:
+        print("训练只用 GT mask(+扰动增强)")
 
     model = BedBox3DNet(backbone=args.backbone).to(device)
     head_params = (list(model.geom_mlp.parameters()) + list(model.fuse_norm.parameters())
@@ -93,7 +97,9 @@ def train(args):
         run_loss, n_batches = 0.0, 0
         pbar = tqdm(train_dl, desc=f"Epoch {epoch}/{args.epochs}", ncols=120, leave=False)
         for frames in pbar:
-            batch, group = assemble_batch(frames, yolo, conf=args.conf)   # YOLO 分割+匹配 GT
+            # GT mask 为主(带扰动增强), 以 yolo_prob 概率换成实时 YOLO mask(匹配 GT)
+            batch, group = assemble_batch(frames, yolo, conf=args.conf,
+                                          yolo_prob=args.yolo_prob)
             if batch is None:
                 continue
             batch = {k: v.to(device) for k, v in batch.items()}
@@ -105,12 +111,13 @@ def train(args):
             run_loss += loss.item(); n_batches += 1
             pbar.set_postfix(loss=f"{run_loss/n_batches:.3f}",
                              c=f"{parts['center']:.2f}", s=f"{parts['size']:.2f}",
-                             h=f"{parts['heading']:.2f}", ovl=f"{parts['overlap']:.2f}")
+                             h=f"{parts['heading']:.2f}", ovl=f"{parts['overlap']:.2f}",
+                             con=f"{parts['contain']:.3f}")
         if epoch > args.warmup:
             scheduler.step()
         train_loss = run_loss / max(1, n_batches)
 
-        m = evaluate(model, val_dl, device, yolo, conf=args.conf)
+        m = evaluate(model, val_dl, device)        # 验证用干净 GT mask
         # 综合评分: center(米) + size(米) + heading(度->放缩) + 重叠(米)
         score = m["center_err"] + m["size_err"] + m["head_mae"] / 90.0 + m["overlap"]
 
@@ -120,6 +127,7 @@ def train(args):
         writer.add_scalar("Val/head_mae_deg",  m["head_mae"],   epoch)
         writer.add_scalar("Val/head_acc10",    m["head_acc10"], epoch)
         writer.add_scalar("Val/overlap_m",     m["overlap"],    epoch)
+        writer.add_scalar("Val/coverage_pct",  m["coverage"],   epoch)
         writer.add_scalar("Val/yolo_recall",   m["recall"],     epoch)
         writer.add_scalar("LR", scheduler.get_last_lr()[0], epoch)
 
@@ -134,7 +142,7 @@ def train(args):
         print(f"Epoch {epoch:3d}/{args.epochs}  loss={train_loss:.3f}  "
               f"center={m['center_err']:.3f}m  size={m['size_err']:.3f}m  "
               f"head={m['head_mae']:.1f}° acc@10={m['head_acc10']:.0f}%  "
-              f"ovl={m['overlap']*100:.1f}cm  recall={m['recall']:.0f}%{mark}")
+              f"ovl={m['overlap']*100:.1f}cm  cover={m['coverage']:.0f}%{mark}")
 
         if no_improve >= args.patience:
             print(f"\nEarly stop: {args.patience} epoch 无改善")
@@ -156,5 +164,7 @@ if __name__ == "__main__":
     p.add_argument("--workers",  type=int, default=8)
     p.add_argument("--yolo",     default=YOLO_DEFAULT)
     p.add_argument("--conf",     type=float, default=0.25, help="YOLO 床置信度阈值")
+    p.add_argument("--yolo-prob", type=float, default=0.3,
+                   help="训练时以该概率用实时 YOLO mask 替代 GT mask(0=纯 GT)")
     p.add_argument("--resume",   action="store_true")
     train(p.parse_args())

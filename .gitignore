@@ -5,3 +5,4 @@ vis_pred/
 best_model.pth
 __pycache__/
 *.log
+*.pth

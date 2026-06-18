@@ -121,6 +121,28 @@ def photometric_aug(rgb):
     return np.clip(img, 0, 255).astype(np.uint8)
 
 
+def perturb_mask(mask_bool, p=0.8):
+    """模拟 YOLO 分割噪声: 随机 腐蚀/膨胀 + 挖洞 + 边缘抖动。让网络对 mask 边界不过度依赖。"""
+    if random.random() > p:
+        return mask_bool
+    m = mask_bool.astype(np.uint8)
+    k = random.choice([3, 5, 7])
+    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    r = random.random()
+    if r < 0.4:
+        m = cv2.erode(m, ker, iterations=random.randint(1, 2))     # 欠分割
+    elif r < 0.8:
+        m = cv2.dilate(m, ker, iterations=1)                       # 过分割(糊出去)
+    if random.random() < 0.3:                                      # 随机挖洞
+        ys, xs = np.nonzero(m)
+        if len(xs) > 50:
+            for _ in range(random.randint(1, 3)):
+                c = random.randrange(len(xs))
+                rad = random.randint(5, max(6, int(0.15 * (xs.max() - xs.min() + 1))))
+                cv2.circle(m, (xs[c], ys[c]), rad, 0, -1)
+    return m > 0
+
+
 # ──────────────────────────────────────────────
 # per-instance 输入构造
 # ──────────────────────────────────────────────
@@ -233,16 +255,18 @@ class BedBox3DDataset(Dataset):
         name, fr = self.items[idx]
         src = self.sources[name]
         g = src.gravity
-        rgb, depth_m = src.load_rgbd(fr)
+        rgb, depth_m, inst = src.load_frame(fr)   # 含 GT 实例 mask
         if self.augment:
-            rgb = photometric_aug(rgb)        # 每次随机光度增强, YOLO 在增强后图上分割
+            rgb = photometric_aug(rgb)        # 随机光度增强(GT-mask 与 YOLO 路径共用)
         floor_d = G.estimate_floor_offset(depth_m, src.K, g)
-        cen, siz, head = [], [], []
+        ids, cen, siz, head = [], [], [], []
         for o in src.labels[fr]:
             center, size, heading = G.box_params(o["corners_cam"], o["cam_dir"], g)
-            cen.append(center); siz.append(size); head.append(heading)
+            ids.append(int(o["instance_id"])); cen.append(center)
+            siz.append(size); head.append(heading)
         return {
-            "rgb": rgb, "depth": depth_m, "K": src.K, "gravity": g, "floor": float(floor_d),
+            "rgb": rgb, "depth": depth_m, "inst": inst, "K": src.K, "gravity": g,
+            "floor": float(floor_d), "ids": ids,
             "centers": np.array(cen), "sizes": np.array(siz), "headings": np.array(head),
         }
 
@@ -280,35 +304,66 @@ def _bed_masks_centroids(res, depth_m, K, min_area=1500):
     return masks, cents
 
 
-def assemble_batch(frames, yolo, conf=0.25, min_area=1500, match_thresh=2.0):
+NPTS = 256          # 每实例用于"框包含 mask 点"损失的采样点数
+
+
+def _sample_mask_points(depth_m, mask_bool, K, fallback):
+    """mask 反投影点云中固定采样 NPTS 个(不足则有放回)。无点则用 fallback(锚点)填充。"""
+    pts = G.backproject(depth_m, K, mask_bool)
+    if len(pts) == 0:
+        return np.tile(fallback, (NPTS, 1)).astype(np.float32)
+    idx = np.random.randint(0, len(pts), NPTS)
+    return pts[idx].astype(np.float32)
+
+
+def _match_yolo_to_gt(masks, cents, f, match_thresh=2.0):
+    """YOLO mask <-> GT 床 按 3D 质心唯一贪心匹配, 产出 (mask, gt_idx) 列表。"""
+    pairs = sorted((np.linalg.norm(cents[mi] - f["centers"][gj]), gj, mi)
+                   for gj in range(len(f["centers"])) for mi in range(len(masks)))
+    out, gt_done, used = [], set(), set()
+    for d, gj, mi in pairs:
+        if d > match_thresh:
+            break
+        if gj in gt_done or mi in used:
+            continue
+        out.append((masks[mi], gj)); gt_done.add(gj); used.add(mi)
+    return out
+
+
+def assemble_batch(frames, yolo=None, conf=0.25, min_area=1500, match_thresh=2.0,
+                   yolo_prob=0.0, perturb=True):
     """
-    主循环: 对一批帧用 YOLO 分割床 -> 每张 GT 床匹配 3D 质心最近的 YOLO mask(唯一贪心) ->
-    用该 mask 裁剪组成网络输入。匹配不到的 GT 床/多余 YOLO 床都忽略。
+    组 batch。逐帧以 yolo_prob 概率用"实时 YOLO mask(匹配 GT)", 否则用"GT mask"。
+    GT mask 路径可选 mask 扰动增强(perturb)以贴近部署噪声。yolo=None 则全程 GT。
     返回 (batch_dict, group) 或 (None, None)。
     """
-    bgr = [cv2.cvtColor(f["rgb"], cv2.COLOR_RGB2BGR) for f in frames]   # ultralytics 吃 BGR
-    results = yolo.predict(bgr, conf=conf, verbose=False)
-    imgs, geoms, anchors, C, S, Hd, F, U, grp = [], [], [], [], [], [], [], [], []
-    for gi, (f, res) in enumerate(zip(frames, results)):
-        masks, cents = _bed_masks_centroids(res, f["depth"], f["K"], min_area)
-        if not masks or len(f["centers"]) == 0:
+    use_yolo = [(yolo is not None and random.random() < yolo_prob) for _ in frames]
+    if any(use_yolo):                                   # 仅对选中的帧批量跑 YOLO
+        ridx = [i for i, u in enumerate(use_yolo) if u]
+        res_list = yolo.predict([cv2.cvtColor(frames[i]["rgb"], cv2.COLOR_BGR2RGB)
+                                 for i in ridx], conf=conf, verbose=False)
+        results = {i: r for i, r in zip(ridx, res_list)}
+
+    imgs, geoms, anchors, C, S, Hd, F, U, grp, P = [], [], [], [], [], [], [], [], [], []
+    for gi, f in enumerate(frames):
+        if len(f["centers"]) == 0:
             continue
-        pairs = sorted((np.linalg.norm(cents[mi] - f["centers"][gj]), gj, mi)
-                       for gj in range(len(f["centers"])) for mi in range(len(masks)))
-        gt_done, used = set(), set()
-        for d, gj, mi in pairs:                       # 按距离升序唯一匹配
-            if d > match_thresh:
-                break
-            if gj in gt_done or mi in used:
-                continue
-            built = build_input(f["rgb"], f["depth"], masks[mi], f["K"])
+        if use_yolo[gi]:                                # 实时 YOLO mask -> 匹配 GT 框
+            masks, cents = _bed_masks_centroids(results[gi], f["depth"], f["K"], min_area)
+            sel = _match_yolo_to_gt(masks, cents, f, match_thresh)
+            items = [(m, gj, False) for m, gj in sel]
+        else:                                           # GT mask (像素=instance_id)
+            items = [((f["inst"] == iid), gj, perturb) for gj, iid in enumerate(f["ids"])]
+        for mask, gj, do_perturb in items:
+            mb = perturb_mask(mask) if do_perturb else mask
+            built = build_input(f["rgb"], f["depth"], mb, f["K"])
             if built is None:
                 continue
             img, geom, anchor = built
             imgs.append(img); geoms.append(geom); anchors.append(anchor)
             C.append(f["centers"][gj]); S.append(f["sizes"][gj]); Hd.append(f["headings"][gj])
             F.append(f["floor"]); U.append(f["gravity"]); grp.append(gi)
-            gt_done.add(gj); used.add(mi)
+            P.append(_sample_mask_points(f["depth"], mb, f["K"], anchor.numpy()))
     if not imgs:
         return None, None
     batch = {
@@ -318,6 +373,7 @@ def assemble_batch(frames, yolo, conf=0.25, min_area=1500, match_thresh=2.0):
         "heading": torch.tensor(np.array(Hd), dtype=torch.float32),
         "floor":  torch.tensor(F, dtype=torch.float32),
         "up":     torch.tensor(np.array(U), dtype=torch.float32),
+        "points": torch.tensor(np.array(P), dtype=torch.float32),     # (M,NPTS,3) mask 点云
     }
     return batch, torch.tensor(grp, dtype=torch.long)
 
@@ -376,9 +432,43 @@ def bev_overlap_loss(center, size, heading, up, group):
     return F.relu(penetration).mean()
 
 
+def containment_loss(center, size, heading, up, points, inlier_frac=0.9, margin=0.0):
+    """
+    惩罚 mask 点落在预测框之外, 让框包含"大部分"对应 mask 点。
+    把点转到框局部坐标, 沿三轴取超出半边长的距离; 仅对最靠内的 inlier_frac
+    比例点求和(忽略最差的离群点 -> "大部分"而非"全部"), 返回标量(米²)。
+    """
+    long, short = heading_to_axes_t(heading, up)        # (M,3)
+    rel = points - center[:, None, :]                   # (M,N,3)
+    lx = (rel * long[:, None, :]).sum(-1)               # 沿长轴
+    ly = (rel * short[:, None, :]).sum(-1)              # 沿短轴
+    lz = (rel * up[:, None, :]).sum(-1)                 # 沿 up
+    half = size / 2.0
+    ox = F.relu(lx.abs() - half[:, 0:1] - margin)
+    oy = F.relu(ly.abs() - half[:, 1:2] - margin)
+    oz = F.relu(lz.abs() - half[:, 2:3] - margin)
+    outside = ox ** 2 + oy ** 2 + oz ** 2               # (M,N) 每点超出量
+    k = max(1, int(inlier_frac * outside.shape[1]))
+    inlier = torch.sort(outside, dim=1).values[:, :k]   # 丢掉最差(1-frac), 抗离群
+    return inlier.mean()
+
+
+@torch.no_grad()
+def box_coverage(center, size, heading, up, points):
+    """每实例: mask 点落在预测框内的比例 (M,)。监控用。"""
+    long, short = heading_to_axes_t(heading, up)
+    rel = points - center[:, None, :]
+    lx = (rel * long[:, None, :]).sum(-1).abs()
+    ly = (rel * short[:, None, :]).sum(-1).abs()
+    lz = (rel * up[:, None, :]).sum(-1).abs()
+    half = size / 2.0
+    inside = (lx <= half[:, 0:1]) & (ly <= half[:, 1:2]) & (lz <= half[:, 2:3])
+    return inside.float().mean(dim=1)
+
+
 def bedbox_loss(pred, batch, w=None):
-    """多任务损失(含硬约束中心 + 重叠惩罚)。返回 (total, dict)。"""
-    w = w or {"center": 5.0, "size": 5.0, "heading": 3.0, "overlap": 2.0}
+    """多任务损失(含硬约束中心 + 重叠惩罚 + 框包含 mask 点)。返回 (total, dict)。"""
+    w = w or {"center": 5.0, "size": 5.0, "heading": 3.0, "overlap": 2.0, "contain": 1.0}
     dev = pred["center_res"].device
     up, size = batch["up"].to(dev), pred["size"]
     center = constrain_center(batch["anchor"].to(dev) + pred["center_res"],
@@ -389,9 +479,11 @@ def bedbox_loss(pred, batch, w=None):
     l_head = F.kl_div(torch.log(pred["heading_prob"] + 1e-8), soft, reduction="batchmean")
     hp = heading_prob_to_deg(pred["heading_prob"])
     l_ovl = bev_overlap_loss(center, size, hp, up, batch["group"])
-    total = (w["center"] * l_center + w["size"] * l_size
-             + w["heading"] * l_head + w["overlap"] * l_ovl)
+    l_con = containment_loss(center, size, hp, up, batch["points"].to(dev))
+    total = (w["center"] * l_center + w["size"] * l_size + w["heading"] * l_head
+             + w["overlap"] * l_ovl + w["contain"] * l_con)
     return total, {"center": l_center.item(), "size": l_size.item(),
+                   "contain": l_con.item(),
                    "heading": l_head.item(), "overlap": l_ovl.item()}
 
 
@@ -411,13 +503,14 @@ def decode(pred, anchor, floor, up):
 
 
 @torch.no_grad()
-def evaluate(model, loader, device, yolo, conf=0.25):
-    """验证同样走 YOLO 分割 -> 匹配 GT -> 推理(与部署一致)。"""
+def evaluate(model, loader, device, yolo=None, conf=0.25, yolo_prob=0.0):
+    """验证: 默认用干净 GT mask(yolo_prob=0); 传 yolo + yolo_prob>0 可做部署式(YOLO)评估。"""
     model.eval()
-    ce, se, he, ovl, npair, nmatched, ngt = [], [], [], 0.0, 0, 0, 0
+    ce, se, he, cov, ovl, npair, nmatched, ngt = [], [], [], [], 0.0, 0, 0, 0
     for frames in loader:
         ngt += sum(len(f["centers"]) for f in frames)
-        batch, group = assemble_batch(frames, yolo, conf=conf)
+        batch, group = assemble_batch(frames, yolo, conf=conf,
+                                      yolo_prob=yolo_prob, perturb=False)
         if batch is None:
             continue
         up = batch["up"].to(device)
@@ -430,15 +523,17 @@ def evaluate(model, loader, device, yolo, conf=0.25):
         se.append((size - batch["size"].to(device)).abs().mean(1).cpu())
         hp = heading_prob_to_deg(pred["heading_prob"])
         he.append(((hp - batch["heading"].to(device) + 180) % 360 - 180).abs().cpu())
+        cov.append(box_coverage(center, size, hp, up, batch["points"].to(device)).cpu())
         pairs = _pair_indices(group)
         if pairs is not None:
             ovl += bev_overlap_loss(center, size, hp, up, group).item() * len(pairs[0])
             npair += len(pairs[0])
     if not ce:
         return {"recall": 0.0, "center_err": 0.0, "size_err": 0.0,
-                "head_mae": 0.0, "head_acc10": 0.0, "overlap": 0.0}
-    ce, se, he = torch.cat(ce), torch.cat(se), torch.cat(he)
+                "head_mae": 0.0, "head_acc10": 0.0, "overlap": 0.0, "coverage": 0.0}
+    ce, se, he, cov = torch.cat(ce), torch.cat(se), torch.cat(he), torch.cat(cov)
     return {
+        "coverage": cov.mean().item() * 100,          # mask 点落在预测框内的比例
         "recall": nmatched / max(1, ngt) * 100,       # YOLO 匹配上的 GT 床比例
         "center_err": ce.mean().item(),
         "size_err":   se.mean().item(),
